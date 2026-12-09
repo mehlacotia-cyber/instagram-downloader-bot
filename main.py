@@ -1,5 +1,5 @@
+
 import os
-import re
 import asyncio
 import tempfile
 import logging
@@ -39,19 +39,47 @@ MAX_TELEGRAM_SIZE = 49 * 1024 * 1024
 
 app = Application.builder().token(TOKEN).build()
 
-# منوی اصلی
-BTN_VIDEO = "🎬 دانلود ویدئو"
-BTN_MP3 = "🎵 دانلود MP3"
-BTN_INSTAGRAM = "📸 دانلود اینستاگرام"
-BTN_MUSIC = "🔎 تشخیص آهنگ"
+# دکمه‌های اصلی
+BTN_INSTAGRAM = "📸 اینستاگرام"
+BTN_YOUTUBE = "▶️ یوتیوب"
 
-MENU = ReplyKeyboardMarkup(
+# دکمه‌های اینستاگرام
+BTN_IG_DOWNLOAD = "📥 دانلود اینستاگرام"
+BTN_IG_MUSIC = "🔎 تشخیص آهنگ"
+
+# دکمه‌های یوتیوب
+BTN_YT_VIDEO = "🎬 دانلود ویدئو"
+BTN_YT_MP3 = "🎵 دانلود MP3"
+BTN_YT_MUSIC = "🔎 تشخیص آهنگ"
+
+BTN_BACK = "🔙 بازگشت"
+
+MAIN_MENU = ReplyKeyboardMarkup(
     [
-        [KeyboardButton(BTN_VIDEO), KeyboardButton(BTN_MP3)],
-        [KeyboardButton(BTN_INSTAGRAM), KeyboardButton(BTN_MUSIC)],
+        [KeyboardButton(BTN_INSTAGRAM)],
+        [KeyboardButton(BTN_YOUTUBE)],
     ],
     resize_keyboard=True,
     is_persistent=True,
+)
+
+INSTAGRAM_MENU = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton(BTN_IG_DOWNLOAD)],
+        [KeyboardButton(BTN_IG_MUSIC)],
+        [KeyboardButton(BTN_BACK)],
+    ],
+    resize_keyboard=True,
+)
+
+YOUTUBE_MENU = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton(BTN_YT_VIDEO)],
+        [KeyboardButton(BTN_YT_MP3)],
+        [KeyboardButton(BTN_YT_MUSIC)],
+        [KeyboardButton(BTN_BACK)],
+    ],
+    resize_keyboard=True,
 )
 
 
@@ -70,33 +98,39 @@ async def unauthorized(update):
 
 
 def valid_instagram_url(url):
-    parsed = urlparse(url)
-    allowed = {
-        "instagram.com",
-        "www.instagram.com",
-        "instagr.am",
-        "www.instagr.am",
-    }
-    return (
-        parsed.scheme in ("http", "https")
-        and parsed.hostname in allowed
-    )
+    try:
+        parsed = urlparse(url)
+        allowed = {
+            "instagram.com",
+            "www.instagram.com",
+            "instagr.am",
+            "www.instagr.am",
+        }
+        return (
+            parsed.scheme in ("http", "https")
+            and parsed.hostname in allowed
+        )
+    except Exception:
+        return False
 
 
 def valid_youtube_url(url):
-    parsed = urlparse(url)
-    allowed = {
-        "youtube.com",
-        "www.youtube.com",
-        "m.youtube.com",
-        "music.youtube.com",
-        "youtu.be",
-        "www.youtube-nocookie.com",
-    }
-    return (
-        parsed.scheme in ("http", "https")
-        and parsed.hostname in allowed
-    )
+    try:
+        parsed = urlparse(url)
+        allowed = {
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            "music.youtube.com",
+            "youtu.be",
+            "www.youtube-nocookie.com",
+        }
+        return (
+            parsed.scheme in ("http", "https")
+            and parsed.hostname in allowed
+        )
+    except Exception:
+        return False
 
 
 def size_limit_hook(data):
@@ -303,6 +337,7 @@ async def process_youtube(update, url, audio=False):
         return
 
     mode = "MP3" if audio else "ویدئو"
+
     status = await update.message.reply_text(
         f"⏳ در حال دریافت {mode}..."
     )
@@ -452,8 +487,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "سلام! 👋 خوش اومدی.\n\n"
-        "از دکمه‌های پایین یکی رو انتخاب کن.",
-        reply_markup=MENU,
+        "یکی از سرویس‌های زیر رو انتخاب کن:",
+        reply_markup=MAIN_MENU,
     )
 
 
@@ -467,33 +502,79 @@ async def handle_text(
 
     text = update.message.text.strip()
 
-    # انتخاب دکمه‌ها
-    modes = {
-        BTN_VIDEO: "video",
-        BTN_MP3: "mp3",
-        BTN_INSTAGRAM: "instagram",
-        BTN_MUSIC: "music",
-    }
-
-    if text in modes:
-        context.user_data["mode"] = modes[text]
-
-        prompts = {
-            "video": "🎬 لینک ویدئوی یوتیوب رو بفرست.",
-            "mp3": "🎵 لینک یوتیوب رو برای دانلود MP3 بفرست.",
-            "instagram": "📸 لینک پست یا ریلز اینستاگرام رو بفرست.",
-            "music": "🔎 لینک ویدئوی اینستاگرام یا یوتیوب رو بفرست.",
-        }
-
+    # انتخاب بخش اینستاگرام
+    if text == BTN_INSTAGRAM:
+        context.user_data.pop("mode", None)
         await update.message.reply_text(
-            prompts[modes[text]],
-            reply_markup=MENU,
+            "📸 بخش اینستاگرام\n\n"
+            "یکی از گزینه‌ها رو انتخاب کن:",
+            reply_markup=INSTAGRAM_MENU,
         )
         return
 
+    # انتخاب بخش یوتیوب
+    if text == BTN_YOUTUBE:
+        context.user_data.pop("mode", None)
+        await update.message.reply_text(
+            "▶️ بخش یوتیوب\n\n"
+            "یکی از گزینه‌ها رو انتخاب کن:",
+            reply_markup=YOUTUBE_MENU,
+        )
+        return
+
+    # بازگشت به منوی اصلی
+    if text == BTN_BACK:
+        context.user_data.pop("mode", None)
+        await update.message.reply_text(
+            "🏠 منوی اصلی:",
+            reply_markup=MAIN_MENU,
+        )
+        return
+
+    # انتخاب عملیات
+    modes = {
+        BTN_IG_DOWNLOAD: (
+            "instagram",
+            "📸 لینک پست یا ریلز اینستاگرام رو بفرست.",
+        ),
+        BTN_IG_MUSIC: (
+            "music",
+            "🔎 لینک ویدئوی اینستاگرام رو بفرست.",
+        ),
+        BTN_YT_VIDEO: (
+            "video",
+            "🎬 لینک ویدئوی یوتیوب رو بفرست.",
+        ),
+        BTN_YT_MP3: (
+            "mp3",
+            "🎵 لینک یوتیوب رو برای دانلود MP3 بفرست.",
+        ),
+        BTN_YT_MUSIC: (
+            "music",
+            "🔎 لینک ویدئوی یوتیوب رو بفرست.",
+        ),
+    }
+
+    if text in modes:
+        mode, prompt = modes[text]
+        context.user_data["mode"] = mode
+
+        keyboard = (
+            INSTAGRAM_MENU
+            if text in (BTN_IG_DOWNLOAD, BTN_IG_MUSIC)
+            else YOUTUBE_MENU
+        )
+
+        await update.message.reply_text(
+            prompt,
+            reply_markup=keyboard,
+        )
+        return
+
+    # دریافت لینک
     mode = context.user_data.pop("mode", None)
 
-    # اگر دکمه‌ای انتخاب نشده باشد، لینک را خودکار تشخیص بده
+    # تشخیص خودکار لینک در صورت ارسال مستقیم
     if mode is None:
         if valid_instagram_url(text):
             mode = "instagram"
@@ -501,8 +582,8 @@ async def handle_text(
             mode = "video"
         else:
             await update.message.reply_text(
-                "لطفاً از دکمه‌های پایین استفاده کن یا یک لینک معتبر بفرست.",
-                reply_markup=MENU,
+                "لطفاً ابتدا اینستاگرام یا یوتیوب رو انتخاب کن.",
+                reply_markup=MAIN_MENU,
             )
             return
 
