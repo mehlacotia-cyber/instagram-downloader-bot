@@ -1,4 +1,6 @@
+
 python-telegram-bot[webhooks]==21.10
 yt-dlp
 requests
 imageio-ffmpeg
+instaloader
