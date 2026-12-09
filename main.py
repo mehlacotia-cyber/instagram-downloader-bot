@@ -1,5 +1,5 @@
-
 import os
+import re
 import asyncio
 import tempfile
 import logging
@@ -10,7 +10,11 @@ import requests
 import yt_dlp
 import imageio_ffmpeg
 
-from telegram import Update
+from telegram import (
+    Update,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -30,20 +34,38 @@ SECRET = os.environ["WEBHOOK_SECRET"]
 OWNER_ID = 9109914297
 AUDD_TOKEN = os.environ.get("AUDD_API_TOKEN")
 
+MAX_DOWNLOAD_SIZE = 500 * 1024 * 1024
+MAX_TELEGRAM_SIZE = 49 * 1024 * 1024
+
 app = Application.builder().token(TOKEN).build()
 
+# منوی اصلی
+BTN_VIDEO = "🎬 دانلود ویدئو"
+BTN_MP3 = "🎵 دانلود MP3"
+BTN_INSTAGRAM = "📸 دانلود اینستاگرام"
+BTN_MUSIC = "🔎 تشخیص آهنگ"
 
-def is_owner(update: Update) -> bool:
+MENU = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton(BTN_VIDEO), KeyboardButton(BTN_MP3)],
+        [KeyboardButton(BTN_INSTAGRAM), KeyboardButton(BTN_MUSIC)],
+    ],
+    resize_keyboard=True,
+    is_persistent=True,
+)
+
+
+def is_owner(update):
     return (
         update.effective_user is not None
         and update.effective_user.id == OWNER_ID
     )
 
 
-async def unauthorized(update: Update):
+async def unauthorized(update):
     if update.effective_message:
         await update.effective_message.reply_text(
-            "⛔️ شما اجازه استفاده از این ربات را ندارید."
+            "⛔️ اجازه استفاده از این ربات را نداری."
         )
 
 
@@ -61,31 +83,58 @@ def valid_instagram_url(url):
     )
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        await unauthorized(update)
-        return
-
-    await update.message.reply_text(
-        "سلام! 👋\n\n"
-        "برای دانلود، لینک پست یا ریلز رو بفرست.\n\n"
-        "برای تشخیص آهنگ:\n"
-        "/music لینک_اینستاگرام\n\n"
-        "🎵 اسم آهنگ و خواننده رو پیدا می‌کنم."
+def valid_youtube_url(url):
+    parsed = urlparse(url)
+    allowed = {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+        "www.youtube-nocookie.com",
+    }
+    return (
+        parsed.scheme in ("http", "https")
+        and parsed.hostname in allowed
     )
 
 
-def download(url, folder):
-    options = {
-        "outtmpl": os.path.join(folder, "%(id)s.%(ext)s"),
-        "format": "best",
-        "noplaylist": False,
-        "playlistend": 10,
+def size_limit_hook(data):
+    if data.get("status") != "downloading":
+        return
+
+    size = data.get("downloaded_bytes", 0)
+    total = data.get("total_bytes") or data.get(
+        "total_bytes_estimate", 0
+    )
+
+    if size > MAX_DOWNLOAD_SIZE or total > MAX_DOWNLOAD_SIZE:
+        raise yt_dlp.utils.DownloadError(
+            "حجم فایل بیشتر از ۵۰۰ مگابایت است."
+        )
+
+
+def base_download_options(folder):
+    return {
+        "outtmpl": os.path.join(
+            folder, "%(title).80s-%(id)s.%(ext)s"
+        ),
         "quiet": True,
         "no_warnings": True,
         "socket_timeout": 30,
         "retries": 2,
+        "max_filesize": MAX_DOWNLOAD_SIZE,
+        "progress_hooks": [size_limit_hook],
     }
+
+
+def download_instagram(url, folder):
+    options = base_download_options(folder)
+    options.update({
+        "format": "best",
+        "noplaylist": False,
+        "playlistend": 10,
+    })
 
     with yt_dlp.YoutubeDL(options) as ydl:
         ydl.download([url])
@@ -98,31 +147,91 @@ def download(url, folder):
     ]
 
 
+def download_youtube(url, folder, audio=False):
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+
+    options = base_download_options(folder)
+    options["ffmpeg_location"] = ffmpeg
+    options["noplaylist"] = True
+
+    if audio:
+        options["format"] = "bestaudio/best"
+    else:
+        options["format"] = (
+            "best[height<=720][ext=mp4]/"
+            "best[height<=720]/best"
+        )
+
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(url, download=True)
+        title = info.get("title", "YouTube")
+
+    files = [
+        os.path.join(folder, name)
+        for name in os.listdir(folder)
+        if os.path.isfile(os.path.join(folder, name))
+        and not name.endswith((".part", ".ytdl"))
+    ]
+
+    if audio and files:
+        source = files[0]
+        output = os.path.join(folder, "audio.mp3")
+
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i", source,
+                "-vn",
+                "-ac", "2",
+                "-b:a", "192k",
+                output,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=180,
+            check=True,
+        )
+
+        files = [output]
+
+    return files, title
+
+
 def recognize_music(url, folder):
     if not AUDD_TOKEN:
         raise RuntimeError("AUDD_API_TOKEN تنظیم نشده است.")
 
-    # دریافت ویدئوی اینستاگرام
-    files = download(url, folder)
+    if valid_instagram_url(url):
+        files = download_instagram(url, folder)
+    elif valid_youtube_url(url):
+        files, _ = download_youtube(url, folder)
+    else:
+        raise RuntimeError("لینک پشتیبانی نمی‌شود.")
 
-    video_extensions = (".mp4", ".webm", ".mkv", ".mov", ".m4v")
-    video_path = next(
-        (p for p in files if p.lower().endswith(video_extensions)),
+    video_extensions = (
+        ".mp4", ".webm", ".mkv", ".mov", ".m4v"
+    )
+
+    video = next(
+        (
+            p for p in files
+            if p.lower().endswith(video_extensions)
+        ),
         None,
     )
 
-    if not video_path:
-        raise RuntimeError("ویدئویی برای تشخیص آهنگ پیدا نشد.")
+    if not video:
+        raise RuntimeError("ویدئو پیدا نشد.")
 
-    # استخراج ۱۲ ثانیه صدا
-    audio_path = os.path.join(folder, "music_sample.mp3")
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    audio_path = os.path.join(folder, "sample.mp3")
 
     subprocess.run(
         [
             ffmpeg,
             "-y",
-            "-i", video_path,
+            "-i", video,
             "-t", "12",
             "-vn",
             "-ac", "1",
@@ -136,18 +245,16 @@ def recognize_music(url, folder):
         check=True,
     )
 
-    if not os.path.exists(audio_path) or os.path.getsize(audio_path) < 1000:
-        raise RuntimeError("صدای قابل‌استفاده‌ای در ویدئو پیدا نشد.")
-
     if os.path.getsize(audio_path) > 10 * 1024 * 1024:
-        raise RuntimeError("حجم نمونه صوتی بیش از حد مجاز است.")
+        raise RuntimeError("نمونه صوتی بیش از حد مجاز است.")
 
-    # ارسال صدا به AudD
     with open(audio_path, "rb") as audio:
         response = requests.post(
             "https://api.audd.io/",
             data={"api_token": AUDD_TOKEN},
-            files={"file": ("music_sample.mp3", audio, "audio/mpeg")},
+            files={
+                "file": ("sample.mp3", audio, "audio/mpeg")
+            },
             timeout=60,
         )
 
@@ -155,38 +262,145 @@ def recognize_music(url, folder):
     data = response.json()
 
     if data.get("status") != "success":
-        error = data.get("error", {})
-        raise RuntimeError(
-            error.get("error_message", "خطا در سرویس تشخیص آهنگ.")
-        )
+        raise RuntimeError("خطا در سرویس تشخیص آهنگ.")
 
     return data.get("result")
 
 
-async def music_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    if not is_owner(update):
-        await unauthorized(update)
-        return
+async def send_file(update, path, title, status):
+    size = os.path.getsize(path)
 
-    if not context.args:
-        await update.message.reply_text(
-            "لطفاً لینک ریلز یا پست رو بعد از دستور بنویس:\n"
-            "/music https://www.instagram.com/reel/..."
+    if size > MAX_DOWNLOAD_SIZE:
+        await status.edit_text(
+            "❌ حجم فایل بیشتر از ۵۰۰ مگابایت است."
         )
         return
 
-    url = context.args[0].strip()
+    if size > MAX_TELEGRAM_SIZE:
+        await status.edit_text(
+            "⚠️ فایل دریافت شد، اما حجم آن از محدودیت ارسال "
+            "مستقیم تلگرام بیشتر است."
+        )
+        return
 
+    with open(path, "rb") as file:
+        await update.message.reply_document(
+            document=file,
+            filename=os.path.basename(path),
+            caption=title[:900],
+            read_timeout=180,
+            write_timeout=180,
+        )
+
+    await status.edit_text("✅ ارسال فایل انجام شد.")
+
+
+async def process_youtube(update, url, audio=False):
+    if not valid_youtube_url(url):
+        await update.message.reply_text(
+            "❌ لینک معتبر یوتیوب بفرست."
+        )
+        return
+
+    mode = "MP3" if audio else "ویدئو"
+    status = await update.message.reply_text(
+        f"⏳ در حال دریافت {mode}..."
+    )
+
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            files, title = await asyncio.to_thread(
+                download_youtube, url, folder, audio
+            )
+
+            if not files:
+                await status.edit_text("❌ فایلی پیدا نشد.")
+                return
+
+            await send_file(
+                update,
+                files[0],
+                f"🎵 {title}" if audio else f"🎬 {title}",
+                status,
+            )
+
+    except Exception:
+        logger.exception("YouTube download failed")
+        await status.edit_text(
+            "❌ دانلود ناموفق بود. ممکن است ویدئو محدود باشد "
+            "یا حجم آن از ۵۰۰ مگابایت بیشتر باشد."
+        )
+
+
+async def process_instagram(update, url):
     if not valid_instagram_url(url):
-        await update.message.reply_text("❌ لینک معتبر اینستاگرام بفرست.")
+        await update.message.reply_text(
+            "❌ لینک معتبر اینستاگرام بفرست."
+        )
         return
 
     status = await update.message.reply_text(
-        "🎵 در حال بررسی و شناسایی آهنگ...\n"
-        "ممکنه کمی طول بکشه."
+        "⏳ در حال دریافت محتوای اینستاگرام..."
+    )
+
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            files = await asyncio.to_thread(
+                download_instagram, url, folder
+            )
+
+            if not files:
+                await status.edit_text("❌ محتوایی پیدا نشد.")
+                return
+
+            sent = 0
+
+            for path in files[:10]:
+                size = os.path.getsize(path)
+
+                if size > MAX_DOWNLOAD_SIZE:
+                    continue
+
+                if size > MAX_TELEGRAM_SIZE:
+                    continue
+
+                with open(path, "rb") as file:
+                    await update.message.reply_document(
+                        document=file,
+                        filename=os.path.basename(path),
+                        read_timeout=120,
+                        write_timeout=120,
+                    )
+
+                sent += 1
+
+            if sent:
+                await status.edit_text(
+                    "✅ ارسال فایل‌ها انجام شد."
+                )
+            else:
+                await status.edit_text(
+                    "❌ فایل قابل ارسال پیدا نشد یا حجم آن "
+                    "بیش از محدودیت تلگرام است."
+                )
+
+    except Exception:
+        logger.exception("Instagram download failed")
+        await status.edit_text(
+            "❌ دانلود ناموفق بود. ممکن است پست خصوصی یا محدود باشد "
+            "یا حجم فایل بیش از حد مجاز باشد."
+        )
+
+
+async def process_music(update, url):
+    if not valid_instagram_url(url) and not valid_youtube_url(url):
+        await update.message.reply_text(
+            "❌ لینک اینستاگرام یا یوتیوب بفرست."
+        )
+        return
+
+    status = await update.message.reply_text(
+        "🔎 در حال شناسایی آهنگ..."
     )
 
     try:
@@ -197,16 +411,15 @@ async def music_command(
 
             if not result:
                 await status.edit_text(
-                    "🔎 آهنگی شناسایی نشد.\n"
-                    "ممکنه صدای ویدئو واضح نباشه یا موسیقی در ۱۲ ثانیه اول نباشه."
+                    "🔎 آهنگی شناسایی نشد. ممکن است موسیقی "
+                    "در ابتدای ویدئو نباشد."
                 )
                 return
 
             title = result.get("title", "نامشخص")
             artist = result.get("artist", "نامشخص")
             album = result.get("album")
-            release_date = result.get("release_date")
-            song_link = result.get("song_link")
+            link = result.get("song_link")
 
             message = (
                 "🎵 آهنگ پیدا شد!\n\n"
@@ -217,23 +430,34 @@ async def music_command(
             if album:
                 message += f"\n💿 آلبوم: {album}"
 
-            if release_date:
-                message += f"\n📅 تاریخ انتشار: {release_date}"
-
-            if song_link:
-                message += f"\n\n🔗 لینک آهنگ:\n{song_link}"
+            if link:
+                message += f"\n\n🔗 لینک آهنگ:\n{link}"
 
             await status.edit_text(message)
 
     except Exception:
         logger.exception("Music recognition failed")
         await status.edit_text(
-            "❌ تشخیص آهنگ ناموفق بود.\n"
-            "ممکنه ویدئو صدا نداشته باشه، پست محدود باشه یا سرویس موقتاً خطا داده باشه."
+            "❌ تشخیص آهنگ ناموفق بود. ممکن است صدا واضح نباشد "
+            "یا سرویس محدودیت داشته باشد."
         )
 
 
-async def handle_link(
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await unauthorized(update)
+        return
+
+    context.user_data.pop("mode", None)
+
+    await update.message.reply_text(
+        "سلام! 👋 خوش اومدی.\n\n"
+        "از دکمه‌های پایین یکی رو انتخاب کن.",
+        reply_markup=MENU,
+    )
+
+
+async def handle_text(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
@@ -241,64 +465,65 @@ async def handle_link(
         await unauthorized(update)
         return
 
-    url = update.message.text.strip()
+    text = update.message.text.strip()
 
-    if not valid_instagram_url(url):
+    # انتخاب دکمه‌ها
+    modes = {
+        BTN_VIDEO: "video",
+        BTN_MP3: "mp3",
+        BTN_INSTAGRAM: "instagram",
+        BTN_MUSIC: "music",
+    }
+
+    if text in modes:
+        context.user_data["mode"] = modes[text]
+
+        prompts = {
+            "video": "🎬 لینک ویدئوی یوتیوب رو بفرست.",
+            "mp3": "🎵 لینک یوتیوب رو برای دانلود MP3 بفرست.",
+            "instagram": "📸 لینک پست یا ریلز اینستاگرام رو بفرست.",
+            "music": "🔎 لینک ویدئوی اینستاگرام یا یوتیوب رو بفرست.",
+        }
+
         await update.message.reply_text(
-            "لطفاً لینک معتبر اینستاگرام بفرست."
+            prompts[modes[text]],
+            reply_markup=MENU,
         )
         return
 
-    status = await update.message.reply_text(
-        "⏳ در حال دریافت محتوا..."
-    )
+    mode = context.user_data.pop("mode", None)
 
-    try:
-        with tempfile.TemporaryDirectory() as folder:
-            files = await asyncio.to_thread(download, url, folder)
+    # اگر دکمه‌ای انتخاب نشده باشد، لینک را خودکار تشخیص بده
+    if mode is None:
+        if valid_instagram_url(text):
+            mode = "instagram"
+        elif valid_youtube_url(text):
+            mode = "video"
+        else:
+            await update.message.reply_text(
+                "لطفاً از دکمه‌های پایین استفاده کن یا یک لینک معتبر بفرست.",
+                reply_markup=MENU,
+            )
+            return
 
-            if not files:
-                await status.edit_text(
-                    "❌ محتوای قابل‌دسترسی پیدا نشد."
-                )
-                return
+    if mode == "video":
+        await process_youtube(update, text, audio=False)
 
-            sent = 0
+    elif mode == "mp3":
+        await process_youtube(update, text, audio=True)
 
-            for path in files[:10]:
-                if os.path.getsize(path) > 49 * 1024 * 1024:
-                    continue
+    elif mode == "instagram":
+        await process_instagram(update, text)
 
-                with open(path, "rb") as file:
-                    await update.message.reply_document(
-                        document=file,
-                        filename=os.path.basename(path),
-                        read_timeout=120,
-                        write_timeout=120,
-                    )
-                sent += 1
-
-            if sent:
-                await status.edit_text(
-                    "✅ ارسال فایل‌ها انجام شد."
-                )
-            else:
-                await status.edit_text(
-                    "❌ حجم فایل‌ها بیش از حد مجاز است."
-                )
-
-    except Exception:
-        logger.exception("Download failed")
-        await status.edit_text(
-            "❌ دانلود ناموفق بود. ممکن است پست خصوصی یا محدود شده باشد."
-        )
+    elif mode == "music":
+        await process_music(update, text)
 
 
 app.add_handler(CommandHandler("start", start))
-app.add_handler(CommandHandler("music", music_command))
 app.add_handler(
-    MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link)
+    MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
 )
+
 
 if __name__ == "__main__":
     app.run_webhook(
